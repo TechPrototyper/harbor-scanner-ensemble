@@ -18,6 +18,7 @@ import (
 
 	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/api"
 	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/config"
+	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/dbrefresh"
 	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/engine"
 	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/grype"
 	"github.com/TechPrototyper/harbor-scanner-toolkit/pkg/harbor"
@@ -46,19 +47,30 @@ func main() {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel(cfg.LogLevel)}))
 	logger.Info("starting", "addr", cfg.Addr, "grype", cfg.GrypePath, "log_level", cfg.LogLevel)
+	for _, w := range cfg.Warnings {
+		logger.Warn("config: " + w)
+	}
+	cfg = resolveDBUpdates(cfg, logger)
+
+	// ctx ends at SIGINT/SIGTERM; it also ends the wait of queued scans and
+	// stops the database refresher.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	store := job.NewMemoryStore()
 	runner := newGrypeRunner(cfg, logger)
-	trivyDriver := trivy.New(trivy.Options{
-		Path:        cfg.TrivyPath,
-		Timeout:     cfg.EngineTimeout,
-		InsecureTLS: cfg.InsecureSkipTLS,
-		UseHTTP:     cfg.UseHTTP,
-	})
-	handler, err := newHandler(cfg, logger, store, runner, trivyDriver, 0)
+	trivyDriver := newTrivyDriver(cfg)
+	handler, err := newHandler(cfg, logger, store, runner, trivyDriver, 0, ctx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
+	}
+
+	if cfg.RefresherEnabled() {
+		sched := newRefresher(cfg, logger, handler, runner, trivyDriver)
+		go sched.Run(ctx)
+	} else {
+		logger.Info("database refresh is off (SCANNER_DB_REFRESH_INTERVAL is zero or negative); the databases stay as the pod start left them")
 	}
 
 	if cfg.JobTTL > 0 && cfg.CleanupInterval > 0 {
@@ -68,9 +80,6 @@ func main() {
 	server := &http.Server{Addr: cfg.Addr, Handler: handler}
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.ListenAndServe() }()
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	select {
 	case <-ctx.Done():
@@ -88,6 +97,66 @@ func main() {
 		}
 	}
 	logger.Info("stopped")
+}
+
+// resolveDBUpdates settles the one combination of settings that cannot
+// both be honoured: letting Grype update its database while it scans
+// (SCANNER_GRYPE_DB_AUTO_UPDATE) and refreshing it from here. Grype has no
+// lock; it replaces its database by deleting the old one and renaming the
+// new one into place, so a scan that starts during an update of another
+// scan finds "database does not exist". The refresher is the one that
+// keeps scans out while it works, so it wins, and the operator is told.
+// Rejecting the combination at startup would send a deployment that
+// switched auto-update on to work around the five-day limit into a crash
+// loop on upgrade, for a setting the refresher makes unnecessary.
+func resolveDBUpdates(cfg config.Config, logger *slog.Logger) config.Config {
+	if cfg.RefresherEnabled() && cfg.DBAutoUpdate {
+		logger.Warn("SCANNER_GRYPE_DB_AUTO_UPDATE=true is ignored while the database refresher is on: "+
+			"Grype's own update would replace the database under scans that are running, so scans run with the update off "+
+			"and the refresher updates it between scans. Remove the setting, or set SCANNER_DB_REFRESH_INTERVAL=0 to go back to Grype's own update",
+			"refresh_interval", cfg.DBRefreshInterval.String())
+		cfg.DBAutoUpdate = false
+	}
+	return cfg
+}
+
+// newTrivyDriver builds the Trivy driver from the configuration: scans
+// run without any database update (the refresher and the init containers
+// provide the databases) and refuse a database older than SCANNER_DB_MAX_AGE.
+func newTrivyDriver(cfg config.Config) *trivy.CLIDriver {
+	return trivy.New(trivy.Options{
+		Path:        cfg.TrivyPath,
+		Timeout:     cfg.EngineTimeout,
+		InsecureTLS: cfg.InsecureSkipTLS,
+		UseHTTP:     cfg.UseHTTP,
+		UpdateDB:    !cfg.TrivySkipDBUpdate,
+		MaxDBAge:    cfg.DBMaxAge,
+	})
+}
+
+// newRefresher builds the scheduler that refreshes the databases of the
+// active engines. It holds the server's gate, so no scan runs while it
+// works, and drops the server's cached engine info after each refresh so
+// that /metadata reports the new database dates at once.
+func newRefresher(cfg config.Config, logger *slog.Logger, srv *api.Server, runner *grype.CLIRunner, trivyDriver engine.Driver) *dbrefresh.Scheduler {
+	var engines []engine.Named
+	for _, name := range cfg.Engines {
+		switch name {
+		case "grype":
+			engines = append(engines, engine.Named{Name: name, Driver: runner})
+		case "trivy":
+			engines = append(engines, engine.Named{Name: name, Driver: trivyDriver})
+		}
+	}
+	return dbrefresh.New(dbrefresh.Options{
+		Engines:        engines,
+		Gate:           srv.Gate(),
+		Interval:       cfg.DBRefreshInterval,
+		RefreshTimeout: cfg.DBRefreshTimeout,
+		GateWait:       cfg.DBRefreshWait,
+		OnRefreshed:    func(string) { srv.InvalidateEngineInfo() },
+		Logger:         logger,
+	})
 }
 
 // newGrypeRunner builds the Grype driver from the configuration. It
@@ -117,7 +186,9 @@ func newGrypeRunner(cfg config.Config, logger *slog.Logger) *grype.CLIRunner {
 // infoTTL (0: the toolkit's default of ten minutes), so they follow a
 // database that is replaced while the pod runs. Starting never depends on
 // them: a missing or invalid database is a warning, not an error.
-func newHandler(cfg config.Config, logger *slog.Logger, store job.Store, runner *grype.CLIRunner, trivyDriver engine.Driver, infoTTL time.Duration) (http.Handler, error) {
+//
+// base ends the wait of queued scans (the process context in main).
+func newHandler(cfg config.Config, logger *slog.Logger, store job.Store, runner *grype.CLIRunner, trivyDriver engine.Driver, infoTTL time.Duration, base context.Context) (*api.Server, error) {
 	registry := engine.NewRegistry()
 	if err := registry.Register("grype", runner); err != nil {
 		return nil, fmt.Errorf("register grype: %w", err)
@@ -164,6 +235,9 @@ func newHandler(cfg config.Config, logger *slog.Logger, store job.Store, runner 
 		EngineInfoTTL: infoTTL,
 		AllowPartial:  cfg.AllowPartial,
 		MergeOptions:  mergeOptions(cfg.ProvenancePrefix),
+		MaxConcurrent: cfg.MaxConcurrent,
+		QueueTimeout:  cfg.QueueTimeout,
+		BaseContext:   base,
 	}, store, runner), nil
 }
 

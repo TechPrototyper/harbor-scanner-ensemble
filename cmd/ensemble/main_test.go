@@ -133,7 +133,7 @@ func testHandler(t *testing.T, cfg config.Config, g *grypeExec, trivyDB string, 
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	runner := newGrypeRunner(cfg, logger)
 	runner.Exec = g
-	h, err := newHandler(cfg, logger, job.NewMemoryStore(), runner, trivyStub{db: trivyDB}, ttl)
+	h, err := newHandler(cfg, logger, job.NewMemoryStore(), runner, trivyStub{db: trivyDB}, ttl, context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +244,7 @@ func TestTrivyOnlyNeverAsksGrype(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	runner := newGrypeRunner(cfg, logger)
 	runner.Exec = counting
-	h, err := newHandler(cfg, logger, job.NewMemoryStore(), runner, trivyStub{db: "2026-12-09T12:00:00Z"}, 0)
+	h, err := newHandler(cfg, logger, job.NewMemoryStore(), runner, trivyStub{db: "2026-12-09T12:00:00Z"}, 0, context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
