@@ -1,327 +1,296 @@
-# Multi-Engine-Adapter: Architektur
+# Architecture
 
-Ziel: **ein** Harbor-Scanner, der intern **n** Engines fährt (heute Trivy und Grype),
-die Befunde deterministisch zu einem Bericht verschmilzt und die Herkunft jedes Fundes
-sichtbar macht. Harbor sieht einen Scanner, blockt auf der Vereinigungsmenge, und die
-CVE-Allowlist greift für beide Engines gleichzeitig.
+harbor-scanner-ensemble is a [Harbor](https://goharbor.io) scanner adapter that
+runs several scanning engines (today Grype and Trivy) for every scan and
+reports one merged, deterministic result. Harbor sees a single scanner,
+blocks on the union of what the engines find, and one CVE allowlist applies
+to all of them.
 
-Das ersetzt den geplanten Harbor-Fork mit n Scannern pro Projekt: kein Eingriff in
-Harbors Kern, kein CNCF-Proposal, kein Carry-Patch, läuft auf 2.15.1 wie es ist.
+It is a thin wiring (`cmd/ensemble`) around
+[harbor-scanner-toolkit](https://github.com/TechPrototyper/harbor-scanner-toolkit),
+which holds the implementation: the Harbor API types and HTTP handler, the job
+store, the engine drivers, the merge. This document describes the behaviour of
+the two together. File and package names below are the toolkit's.
 
-## 1. Grundentscheidungen
+## Goals and non-goals
 
-| Entscheidung | Wahl | Begründung |
-|---|---|---|
-| Ein Repo oder zwei | ein Repo, ein Binary, n Treiber | Der Merge braucht beide Report-Modelle; zwei Repos hieße ein geteiltes Modul und doppelte Releases. |
-| Engine-Auswahl | `SCANNER_ENGINES=grype,trivy` (Default `grype`) | Der reine Grype-Adapter bleibt als Ein-Engine-Fall erhalten, das ist der veröffentlichte Nutzen. |
-| Merge | deterministisch, kein Modell | Der Bericht entscheidet über Auslieferung. Gleiche Eingabe muss gleiche Ausgabe geben und begründbar sein. Gemessene Varianz ist mechanisch (s. § 7). |
-| Ausführung | alle Engines parallel | Laufzeit ist max(t_i), nicht die Summe. |
-| Teilausfall | strikt: eine fehlgeschlagene Engine lässt den Scan fehlschlagen | Ein still degradiertes Sicherheitsgate ist schlimmer als ein sichtbarer Fehler. Abschaltbar per `SCANNER_ALLOW_PARTIAL`. |
-| Repo-Name | bleibt `harbor-scanner-grype` | Eine Stunde alt, Umbenennen später ist ein GitHub-Feature mit Redirect. Nicht jetzt entscheiden. |
+Goals
 
-## 2. Paketschnitt
+* One Harbor scanner, n engines, one report. Harbor keeps its one-scanner-per-project model.
+* The gate covers the union of the engines' findings, and every finding says
+  which engine reported it.
+* The same input gives the same report. No model, no heuristics, no
+  randomness in the scan path: the report decides whether an image is
+  released, so every decision has to be explainable from the inputs.
+* A failing engine is visible, not silently ignored.
+* Nothing outside the adapter has to change: no Harbor fork, no patch.
+
+Non-goals
+
+* Choosing engines per project or per scan. The set is fixed per deployment
+  (`SCANNER_ENGINES`).
+* High availability or persistence. Jobs live in memory, so exactly one
+  replica runs (the chart refuses more) and a restart forgets pending jobs.
+* Authentication of the adapter itself. Restrict access with network policy.
+* Scanning anything but vulnerabilities of OS and language packages
+  (`trivy --scanners vuln`; no secrets, misconfiguration or licences).
+* Refreshing vulnerability databases in a running pod (see "Database handling").
+
+## Request flow
 
 ```
-pkg/harbor      Report-Modell (vorhanden, unverändert)
-pkg/engine      NEU  Treiber-Schnittstelle + Registry + paralleler Lauf
-pkg/grype       vorhanden -> implementiert engine.Driver
-pkg/trivy       NEU  implementiert engine.Driver
-pkg/merge       NEU  Kanonisierung, Dedup, Feldregeln, Provenienz
-pkg/api         vorhanden, ruft künftig engine.RunAll + merge.Merge
-pkg/job         vorhanden, unverändert
-internal/config vorhanden, neue Schlüssel
+Harbor ── POST /api/v1/scan ──▶ job store (Pending) ──▶ 202 + job id
+                                     │
+                                     ▼  goroutine
+                          engine.RunAll: every engine in parallel,
+                          each with its own timeout
+                                     │
+                                     ▼
+                          merge.Merge ──▶ report (Finished) or error (Failed)
+
+Harbor ── GET /api/v1/scan/{id}/report ──▶ 302 while pending, 200 when finished
 ```
 
-Die Schnittstelle:
+Harbor's registry credentials (`Basic` or `Bearer`) are handed to each engine
+through environment variables of the child process, never on a command line
+and never logged. `GET /api/v1/metadata` and `GET /healthz` complete the
+surface. With the default single engine `grype` the server takes the legacy
+single-runner path (no merge, no provenance prefix); with any other
+`SCANNER_ENGINES` it takes the multi-engine path described here.
+
+## The engine driver interface
 
 ```go
-package engine
-
-type Target struct {
-    Repository string            // wie von Harbor geliefert
-    Digest     string
-    Registry   string            // URL
-    Auth       string            // Authorization-Header von Harbor, nie geloggt
-}
-
-type Info struct {
-    Name    string  // "grype", "trivy"
-    Version string  // Engine-Version
-    DB      string  // Version/Datum der Vulnerability-DB
-}
-
 type Driver interface {
     Info(ctx context.Context) (Info, error)
     Scan(ctx context.Context, t Target) ([]harbor.VulnerabilityItem, error)
 }
+
+type Target struct {
+    Repository, Digest string
+    Registry string // registry URL
+    Auth     string // Authorization header value from Harbor
+}
+
+type Info struct{ Name, Version, DB string } // DB: build date of the vulnerability database
 ```
 
-Jeder Treiber liefert bereits **Harbor-Items**, nicht sein Rohformat. Die engine-spezifische
-Übersetzung bleibt beim Treiber; der Merge sieht nur noch ein einziges Modell. Der Treiber
-setzt dabei `VendorAttributes["source"] = <name>` und, falls die Engine eine andere Kennung
-verwendet als die kanonische, `VendorAttributes["source_id"]`.
+A driver returns **Harbor items**, not its engine's raw format, so the merge
+only ever sees one model. It sets `vendor_attributes["source"]` to its engine's
+name and, when it reports a finding under a canonical CVE instead of the
+identifier its engine used, `vendor_attributes["source_id"]`.
 
-`RunAll` startet alle Treiber parallel, mit eigenem Timeout je Treiber, und sammelt
-Ergebnis oder Fehler pro Engine.
+* `pkg/grype` runs `grype registry:<host>/<repository>@<digest> -o json`.
+* `pkg/trivy` runs `trivy image --format json --quiet --scanners vuln <host>/<repository>@<digest>`.
 
-## 3. Kanonisierung der Kennung
+`engine.RunAll` runs all selected drivers in parallel, each under its own timeout
+(`SCANNER_ENGINE_TIMEOUT`); one driver's failure or panic never cancels
+another, and its result carries the error. The registry refuses two engines
+whose names start with the same letter, because that letter is the provenance
+marker. `SCANNER_ENGINES` currently accepts `grype` and `trivy`; a further
+engine also has to be added to the list of known names in `pkg/config`.
 
-Der Merge-Schlüssel ist `(canonicalID, package, version)`.
+## What makes two findings the same
 
-`canonicalID`:
-1. Beginnt die Kennung mit `CVE-`, ist sie kanonisch.
-2. Sonst: erste `CVE-`-Kennung aus den verwandten Einträgen der Engine.
-   Grype liefert sie in `relatedVulnerabilities[]`, Trivy in `References` bzw. `VulnerabilityID`.
-3. Sonst bleibt die Originalkennung (GHSA, ALAS, …).
+The merge key is `(canonical ID, package, normalised version)`.
 
-Die Originalkennung wandert immer nach `VendorAttributes["ids_by_source"]`, damit nichts verloren geht.
+**Identifier.** A `CVE-…` identifier is canonical. Engines report one
+vulnerability under different identifiers (CVE, GHSA, `GO-…`, vendor
+advisories), so a driver resolves its engine's identifier to a CVE where the
+engine's own data allows it. The Grype driver does this (`SCANNER_PREFER_CVE`,
+default on): a non-CVE finding is reported under the first CVE in its
+`relatedVulnerabilities`, and the original identifier is kept as `source_id`
+so the report still says what the engine called it. Trivy mostly reports CVEs;
+a non-CVE identifier it reports stays as it is, also recorded as `source_id`.
+Anything unresolvable keeps its original identifier.
 
-**Gemessen an echten Daten** (unser Adapter-Image, 07.09.2026): Grype meldet 34 Funde unter
-einer GHSA-Kennung, davon sind 32 über `relatedVulnerabilities` auf eine CVE auflösbar. Die
-Kanonisierung hebt die Schnittmenge der beiden Scanner also messbar an; ohne sie wären es 31
-gemeinsame Funde.
+**Package.** Names are compared as given. `NormalizePackage` is a hook of the
+merge options for engines that disagree about names (source against binary
+package); the ensemble leaves it at the identity, because for Go modules and
+the distribution packages measured so far the engines agree.
 
-**Bekanntes Risiko:** Paketnamen können sich zwischen Engines unterscheiden, bei OS-Paketen
-etwa Quell- gegen Binärpaket. Für Go-Binaries stimmen sie überein (`stdlib`,
-`golang.org/x/crypto`, beide identisch). Der Merge bekommt deshalb einen Normalisierungs-Hook
-für Paketnamen, vorerst mit der Identität als Implementierung.
+**Version.** A leading `v` and then a leading `go` are stripped. Go's standard
+library is `v1.24.13` to Trivy and `go1.24.13` to Grype, and without the
+normalisation not one standard-library finding merges.
 
-## 4. Feldregeln beim Verschmelzen
+**Within one engine.** Findings with the same key are folded too. Grype
+reports some vulnerabilities twice, once under the CVE and once under a `GO-…`
+entry that resolves to the same CVE (48 of the 115 findings below); Trivy does
+not.
 
-Deterministisch, dokumentiert, jede Regel ein eigener Test.
+Measured on two real reports of the same image on the same day (the golden
+fixtures in `pkg/merge/testdata`: Grype 163 matches, Trivy 94 findings):
 
-| Feld | Regel |
+| Step | Findings in both |
 |---|---|
-| `severity` | höchste gewinnt (Critical > High > Medium > Low > Negligible > Unknown) |
-| `fix_version` | Vereinigung der Versionslisten, Leerzeichen entfernt, dedupliziert, sortiert, mit `,` verbunden |
-| `description` | längste nicht-leere; danach Provenienz-Präfix (§ 5) |
-| `links` | Vereinigung, dedupliziert, stabile Reihenfolge |
-| `preferred_cvss` | höchster Base-Score; bei Gleichstand v3.x vor v2 |
-| `cwe_ids` | Vereinigung, sortiert |
-| `layer` | erster nicht-leerer |
-| `vendor_attributes` | flache Vereinigung plus die eigenen Schlüssel aus § 5 |
+| keys as reported | 2 |
+| + CVE identifiers | 44 |
+| + version normalisation | **94** |
 
-Report-`severity` ist das Maximum über alle verschmolzenen Items.
-Die Ausgabe ist stabil sortiert nach `(severity absteigend, canonicalID, package)`, damit
-zwei Läufe über dieselbe Eingabe byte-gleich sind.
+Grype's 163 matches fold into 115 findings; the merged report has 115, of
+which 94 were found by both engines and 21 by Grype alone.
 
-## 5. Provenienz
+## How the fields merge
 
-**Sichtbar in Harbors Oberfläche**, weil `vendor_attributes` dort vermutlich nicht gerendert
-wird: ein Präfix am Anfang der Beschreibung.
+| Field | Rule |
+|---|---|
+| `severity` | highest wins (Critical > High > Medium > Low > Negligible > Unknown). Of the 94 shared findings 19 had different severities; every one is reported at the higher level |
+| `fix_version` | the engines' values split on commas, trimmed, deduplicated, sorted as plain strings (byte-wise, not version order) and joined with `,` |
+| `description` | the longest non-empty one, behind the provenance prefix |
+| `links` | union, deduplicated; engines in name order, then each engine's own order |
+| `preferred_cvss` | highest V3 score (with its vector) and highest V2 score (with its vector), each independently |
+| `vendor_attributes.CVSS` | per scoring source, see below |
+| `cwe_ids` | union, sorted |
+| `layer` | first non-empty |
+| `vendor_attributes` | union of the engines' attributes (for a key both set, the engine whose name sorts last wins) with `source` and `source_id` removed, plus the provenance keys below |
 
-* `(*)` — alle erfolgreich gelaufenen Engines haben den Fund gemeldet
-* `(T)` — nur Trivy
-* `(G)` — nur Grype
-* bei mehr als zwei Engines und Teilmenge: sortierte Initialen, etwa `(GT)`
+**Fix versions.** Trivy lists several release branches in one string
+(`17.0.21.1, 21.0.13.1`); Grype reports one version per finding. For that
+version the driver uses Grype's own `matchDetails[].fix.suggestedVersion` (the
+smallest fix above the installed version, computed with Grype's comparators)
+and falls back to the first entry of `fix.versions` only if Grype made no
+suggestion. That list is sorted ascending, so its first entry is the oldest
+branch's fix: for Go's standard library 1.26.2 it named 1.25.10, a version
+below the one installed. On the golden data that affected 26 of 115 findings.
+Splitting and deduplicating in the merge is what keeps `21.0.13.1` from
+appearing twice. The version lists as the engines gave them stay available in
+`fix_by_source`.
 
-Die Initiale kommt aus `Driver.Info().Name`, erster Buchstabe groß. Beim Start prüft die
-Registry auf Kollisionen und verweigert den Dienst bei doppelten Initialen. Abschaltbar über
-`SCANNER_PROVENANCE_PREFIX=false`.
+**CVSS.** Harbor's portal fills its CVSS3 column from
+`vendor_attributes.CVSS`, a map `{source: {V3Score, V3Vector, V2Score,
+V2Vector}}` (Trivy's native shape; absent fields omitted), printing
+`<source>: <V3Score>` for every key. Both drivers write it. Trivy keeps its
+vendor keys (`nvd`, `redhat`, `ghsa`, `bitnami`, …). The Grype driver names
+each score's source the same way: `nvd@nist.gov` is `nvd`; any other non-empty
+source keeps its name; an empty source (Grype leaves it empty for GitHub
+advisory scores and for distribution vendors' own scores) is named after the
+namespace of the record it came from (`nvd:*` → `nvd`, `github:*` → `ghsa`,
+`<distro>:distro:…` → the distribution, anything else → `grype`). If a Grype
+vulnerability has no 3.x/2.x score of its own, the score (and an empty
+description) is taken from the related record with the same ID as the reported
+finding, or, for an advisory covering several CVEs, from the related record
+with the highest v3 score; never another vulnerability's text. CVSS 4.0 has no
+field in Harbor's model, so a v4-only finding has no score.
 
-**Maschinenlesbar** in `vendor_attributes`:
+The merge builds one map per finding as the union over sources. If both
+engines have an entry for the same source, the entry with the higher V3 score
+is kept as a whole, then the higher V2 score, then the engine whose name
+sorts first. On the golden data 111 of 115 findings carry the attribute.
+
+**CWE.** Grype writes `cwes[]` as `{cve, cwe, source, type}`. The driver reads
+`cwe`, drops empty IDs and repeats. Merged, 107 of 115 findings carry a CWE.
+
+The report severity is the highest item severity, and items are sorted by
+severity (descending), ID, package, version.
+
+## Provenance
+
+Harbor's UI shows no vendor attributes other than the CVSS scores, so
+provenance is also a prefix on every description (`SCANNER_PROVENANCE_PREFIX`, default on):
+
+* `(*)` — every engine that ran successfully reported it
+* `(G)`, `(T)`, `(GT)` — the sorted initials of the engines that did
+
+On the golden data: `(*)` 94, `(G)` 21, `(T)` 0. For machines, the same
+information and what each engine said are in `vendor_attributes`:
 
 ```json
 {
   "sources": ["grype", "trivy"],
-  "severity_by_source": {"grype": "Critical", "trivy": "High"},
-  "ids_by_source": {"grype": "GHSA-5cgq-3rg8-m6cv", "trivy": "CVE-2026-56854"},
-  "fix_by_source": {"grype": "0.52.0", "trivy": "0.55.0"}
+  "severity_by_source": {"grype": "Medium", "trivy": "High"},
+  "ids_by_source": {"grype": "GHSA-…", "trivy": "CVE-…"},
+  "fix_by_source": {"grype": "1.26.3", "trivy": "1.25.10, 1.26.3"},
+  "CVSS": {"nvd": {"V3Score": 7.5, "V3Vector": "CVSS:3.1/…"}, "redhat": {"V3Score": 7.5, "V3Vector": "CVSS:3.1/…"}}
 }
 ```
 
-Damit ist jede Merge-Entscheidung im Nachhinein nachvollziehbar, ohne die Rohberichte zu brauchen.
+Together they make every merge decision reconstructible without the raw reports.
 
-## 6. Metadata, Betrieb, Ressourcen
+## Determinism
 
-* `/api/v1/metadata` meldet `scanner.name` als die verbundene Liste, etwa `grype+trivy`,
-  `version` ist die Adapter-Version. Die Engine- und DB-Versionen stehen in den Capabilities.
-* Engine-Versionen werden beim Start ermittelt und mit TTL zwischengespeichert; `/metadata`
-  darf keine Prozesse starten, Harbor ruft es häufig.
-* **Datenbanken:** beide Engines brauchen ihre Vulnerability-DB. Einmal beim Start laden,
-  danach per `SCANNER_DB_REFRESH_INTERVAL` auffrischen, Ablage in einem `emptyDir`. Nicht pro
-  Scan laden, das war im Skript-Ansatz die Hauptlaufzeit.
-* **Ressourcen:** zwei DBs im Speicher sind der Kostenpunkt. Requests klein halten,
-  Limits großzügig, Requests klein: auf CPU-knappen Knoten bleibt der Pod
-  sonst Pending.
-* Ein Replica. Der Job-Store ist im Speicher, das bleibt so.
+The same engine results give the same list of findings, byte for byte:
 
-## 7. Warum kein Modell im Scan-Pfad
+* every fold decision is taken in a canonical order, engines sorted by name and
+  then each engine's own item order, so the order of the results does not matter;
+* nothing is ever built by ranging over a map; ties are broken by explicit rules
+  (the lower ID, the first in fold order);
+* the output is sorted.
 
-Gemessen an den beiden echten Berichten desselben Images:
+Tests run the merge twice and with the engines swapped over the golden reports
+and compare the JSON. What is not deterministic is the report envelope:
+`generated_at` is the wall-clock time of the scan, and the engines themselves
+change with their databases.
 
-| Prüfung | Ergebnis |
-|---|---|
-| gemeinsame Funde (vor Kanonisierung) | 31 |
-| davon Severity identisch | 29 |
-| davon Severity abweichend | 2 |
-| Fix-Version abweichend | 29, ausschließlich Formatierung (`1.25.8, 1.26.1` gegen `1.25.8,1.26.1`) |
+## Failure handling
 
-Die "große Vielfalt der Berichtselemente" existiert nicht. Es sind zwei stabile, versionierte
-JSON-Schemata, und die Abweichungen sind Leerzeichen und eine einzige Severity-Skalendifferenz.
-Ein Modell brächte Nichtdeterminismus, Latenz und Halluzinationsrisiko in eine Entscheidung,
-die ein Image blockiert oder freigibt.
+If an engine fails (error, timeout, panic), the scan fails and the error names
+every failed engine: a gate that silently drops an engine is worse than one
+that visibly fails. With `SCANNER_ALLOW_PARTIAL=true` the scan succeeds with
+the engines that finished; failed engines contribute nothing and do not count
+for the `(*)` marker: with one of two engines failed, what the other found is
+marked `(*)`, not `(G)` or `(T)`. Turn it on only if scanning with fewer engines beats
+not scanning.
 
-Sinnvoll ist ein Modell **offline**: Abweichungen zwischen Engines auswerten, um daraus neue
-Normalisierungsregeln abzuleiten, oder einen Bericht für Menschen zusammenfassen. Beides
-außerhalb des Scan-Pfads, beides ohne Einfluss auf das Gate.
+## Database handling
 
-## 8. Konfiguration (neu)
+Both engines need their vulnerability database on a writable volume
+(`readOnlyRootFilesystem` is on; each engine also needs `HOME` and `TMPDIR`
+there, see [DEPLOYING-ON-KUBERNETES.md](DEPLOYING-ON-KUBERNETES.md)).
 
-| Variable | Default | Bedeutung |
+* **At pod start**, init containers of the same image download the databases
+  into one `emptyDir` per engine: `grype db update` and
+  `trivy image --download-db-only --quiet`.
+* **Grype** is run with `GRYPE_DB_AUTO_UPDATE=false`
+  (`SCANNER_GRYPE_DB_AUTO_UPDATE`): the database is never refreshed afterwards.
+  Restart the pod to fetch a new one. By default Grype also refuses a
+  database built more than five days ago.
+* **Trivy** is not told to skip its update (`TRIVY_SKIP_DB_UPDATE=false`), so it
+  downloads a fresh database during a scan once its current one says it is due,
+  which needs network access to its database registry at scan time.
+* `SCANNER_DB_REFRESH_INTERVAL` is accepted and validated but nothing acts on it.
+  No process re-downloads databases on a timer.
+
+`GET /api/v1/metadata` reports `scanner.name` (the engine names joined with
+`+`), `scanner.version` (Grype's version, when Grype is active) and, as properties, every engine's
+version (`harbor.scanner-adapter/engine.<name>`) and database build date
+(`….<name>.db`). `harbor.scanner-adapter/vulnerability-database-updated-at` is the
+oldest of the engines' dates: a report is only as current as the stalest
+database behind it. The engines are asked (`Info`) when that answer is older
+than ten minutes, so the dates follow a database that was replaced under the
+running pod, and `/metadata` itself does not start a process per request.
+
+Grype's date comes from `grype db status -o json` (`grype version` has no
+database information), under a timeout of ten seconds and without network
+access. A missing or invalid database, or a failing call, gives no date and one
+warning in the log with Grype's own message and its stderr. It never prevents
+startup. Trivy's date comes from `trivy version --format json`.
+
+## Configuration
+
+All keys are environment variables; invalid values stop the process at startup.
+
+| Variable | Default | Meaning |
 |---|---|---|
-| `SCANNER_ENGINES` | `grype` | Kommaliste der aktiven Engines |
-| `SCANNER_ENGINE_TIMEOUT` | `5m` | Timeout je Engine |
-| `SCANNER_ALLOW_PARTIAL` | `false` | Scan gilt trotz Engine-Ausfall als erfolgreich |
-| `SCANNER_PROVENANCE_PREFIX` | `true` | `(*)`, `(T)`, `(G)` vor der Beschreibung |
-| `SCANNER_TRIVY_PATH` | `trivy` | Pfad zum Trivy-Binary |
-| `SCANNER_DB_REFRESH_INTERVAL` | `12h` | Auffrischung der Vulnerability-DBs |
+| `SCANNER_ENGINES` | `grype,trivy` | active engines, comma separated |
+| `SCANNER_ENGINE_TIMEOUT` | `5m` | timeout per engine; they run in parallel |
+| `SCANNER_ALLOW_PARTIAL` | `false` | succeed with the engines that finished |
+| `SCANNER_PROVENANCE_PREFIX` | `true` | the `(*)`, `(G)`, `(T)` markers |
+| `SCANNER_PREFER_CVE` | `true` | report findings under their CVE where Grype relates them to one |
+| `SCANNER_GRYPE_PATH` / `SCANNER_TRIVY_PATH` | `grype` / `trivy` (`/usr/bin/…` in the image) | engine binaries |
+| `SCANNER_SCAN_TIMEOUT` | `5m` | additional timeout of one Grype run |
+| `SCANNER_GRYPE_DB_AUTO_UPDATE` | `false` | let Grype update its database per scan |
+| `SCANNER_REGISTRY_INSECURE_SKIP_TLS` / `SCANNER_REGISTRY_USE_HTTP` | `false` | registry connection options |
+| `SCANNER_API_ADDR` | `:8080` | listen address |
+| `SCANNER_JOB_TTL` / `SCANNER_CLEANUP_INTERVAL` | `1h` / `5m` | how long finished jobs are kept; `0` disables cleanup |
+| `SCANNER_LOG_LEVEL` | `info` | debug, info, warn, error |
+| `SCANNER_DB_REFRESH_INTERVAL` | `12h` | accepted, currently without effect |
 
-Bestehende Schlüssel bleiben unverändert.
+## Why no model in the scan path
 
-## 9. Teststrategie
-
-Die beiden echten Berichte aus dem Lauf vom 07.09.2026 (`trivy.json` 94 Funde, `grype.json`
-163 Funde, dasselbe Image) sind die Golden Fixtures. Damit ist der Merge gegen reale Daten
-prüfbar, nicht gegen erdachte.
-
-Prüfbare Zusagen:
-* Die Schnittmenge nach Kanonisierung ist **größer als 31**, denn 32 GHSA-Funde lösen sich auf CVEs auf.
-* Kein Fund geht verloren: die Zahl der Ergebnis-Items ist gleich der Zahl eindeutiger Schlüssel.
-* Jedes Item trägt genau ein Provenienz-Präfix, und die Summe über `(*)`, `(T)`, `(G)` ergibt die Gesamtzahl.
-* CVE-2026-56858 und CVE-2026-56860 erscheinen als `High`, nicht als `Medium` (höchste gewinnt).
-* Zwei Läufe über dieselbe Eingabe erzeugen byte-gleiche Ausgabe.
-
-## 10. Arbeitspakete für coderplus
-
-Jedes Paket ein Harness-Lauf, Tests zuerst, rot vorgegeben.
-
-| # | Inhalt | Abnahme |
-|---|---|---|
-| M1 | `pkg/engine`: Schnittstelle, Registry, Initialen-Kollisionsprüfung, paralleler Lauf mit Timeout und Fehlersammlung | Registry lehnt doppelte Initialen ab; ein langsamer Treiber blockiert den anderen nicht |
-| M2 | `pkg/grype` auf `engine.Driver` umstellen, Verhalten unverändert | bestehende Grype-Tests bleiben grün |
-| M3 | `pkg/trivy`: Treiber, `trivy image --format json`, Mapping auf Harbor-Items | Mapping-Test gegen `trivy.json`-Fixture, 94 Items, Severity-Verteilung wie gemessen |
-| M4 | `pkg/merge`: Kanonisierung, Merge-Schlüssel, Feldregeln, stabile Sortierung | Golden-Test über beide Fixtures, Zusagen aus § 9 |
-| M5 | Provenienz: Präfix und `vendor_attributes` | Präfixverteilung stimmt, abschaltbar |
-| M6 | Verdrahtung in `pkg/api` und `internal/config`, `/metadata` mit Engine-Liste und Cache | Ende-zu-Ende-Test über httptest mit zwei Fake-Treibern |
-| M7 | Dockerfile mit beiden Binaries, DB-Vorwärmung, Chart-Werte | `helm lint` grün, Image startet ohne Netz mit vorgeladener DB |
-
-M2 vor M3, M4 nach M3, sonst ist die Reihenfolge frei.
-
-## 11. Offene Punkte für Tim
-
-* Repo-Name: bleibt vorerst `harbor-scanner-grype`, Umbenennung später möglich.
-* Ob der Merge-Adapter den reinen Grype-Adapter auf GitHub ersetzt oder als zweiter
-  Betriebsmodus daneben steht. Vorschlag: derselbe Code, Modus über `SCANNER_ENGINES`.
-* Ob Trivy zusätzlich zu Harbors eingebautem Trivy läuft (dann zweimal dieselbe Engine im
-  Cluster) oder ob Harbors Trivy nach dem Umstieg abgeschaltet wird.
-
----
-
-## 12. Nachmessung an den Fixtures (07.09.2026, vor dem Schnitt der Pakete)
-
-Die Zahlen in § 3, § 7 und § 9 stammen aus einer Vorabzählung. Eine Nachmessung
-direkt auf `pkg/merge/testdata/{trivy,grype}.json` ergibt abweichende Werte. Die
-Architektur bleibt gültig, die **Zusagen in § 9 werden durch die gemessenen
-Werte unten ersetzt**, und eine Regel kommt hinzu.
-
-### 12.1 Neue Regel: Versionen normalisieren
-
-Der Merge-Schlüssel braucht neben dem Paketnamen-Hook auch eine
-**Versions-Normalisierung**. Dieselbe Go-Standardbibliothek heißt
-
-* bei Trivy `v1.24.13`
-* bei Grype `go1.24.13`
-
-Ohne Normalisierung merged kein einziger stdlib-Fund. Regel: führendes `v` bzw.
-`go` entfernen, dann vergleichen. Das ist die wirksamste Einzelregel im ganzen
-Merge (siehe Tabelle).
-
-### 12.2 Gemessene Werte
-
-| Größe | ohne Kanonisierung | + ID-Kanonisierung | + Versions-Normalisierung |
-|---|---|---|---|
-| Schnittmenge | 2 | 44 | **94** |
-| Vereinigung | 207 | 165 | **115** |
-| nur Trivy | 92 | 50 | **0** |
-| nur Grype | 113 | 71 | **21** |
-
-Grype meldet 163 Matches, aber nur **115 eindeutige Schlüssel**: 48 Funde
-erscheinen doppelt, weil dieselbe Schwachstelle einmal unter der CVE- und
-einmal unter einer `GO-…`-Kennung geliefert wird, die auf dieselbe CVE
-auflöst. **Der Merge braucht deshalb auch eine Deduplizierung innerhalb einer
-Engine**, nicht nur zwischen Engines. Trivy hat keine Dubletten.
-
-Nicht-CVE-Kennungen bei Grype: 101 von 163, davon 97 über
-`relatedVulnerabilities` auf eine CVE auflösbar (nicht 34/32).
-
-### 12.3 Severity-Abweichungen
-
-19 der 94 gemeinsamen Funde haben abweichende Severity, nicht 2. Beispiele:
-
-| CVE | Paket | Trivy | Grype | gemerged |
-|---|---|---|---|---|
-| CVE-2026-39830 | golang.org/x/crypto | High | Critical | Critical |
-| CVE-2026-39834 | golang.org/x/crypto | Medium | Critical | Critical |
-| CVE-2026-25681 | golang.org/x/net | High | Medium | High |
-| CVE-2026-56855 | golang.org/x/crypto | Unknown | High | High |
-
-Das ändert nichts an der Regel „höchste gewinnt", macht sie aber wichtiger:
-19 Funde landen höher, als eine einzelne Engine sie meldet. Genau das ist der
-Zweck des Multi-Engine-Betriebs.
-
-### 12.4 Ersetzte Zusagen für die Tests (§ 9)
-
-* Schnittmenge nach Kanonisierung **und** Versions-Normalisierung: **exakt 94**
-* Vereinigung, also Anzahl Items im Bericht: **exakt 115**
-* Präfixverteilung: `(*)` **94**, `(G)` **21**, `(T)` **0**
-* Severity-Abweichungen: **19**, alle zugunsten der höheren Stufe
-* CVE-2026-56858 und CVE-2026-56860: Trivy High, Grype Medium, gemerged **High**
-* Grype-interne Dubletten: 163 Matches → 115 Schlüssel
-* Zwei Läufe über dieselbe Eingabe erzeugen byte-gleiche Ausgabe
-
-
----
-
-## 13. Cluster-Test 07.09.2026, echtes Image, echte Engines
-
-Image `<registry>/platform/harbor-scanner-ensemble:v2026.09.07-2` (im Cluster
-per Kaniko gebaut), Pod in ns `harbor`, Scan des Adapter-Images selbst
-ueber `http://harbor-core:80`.
-
-| | Wert |
-|---|---|
-| Items | 99 |
-| Dauer | 35 s, beide Engines parallel |
-| Severity | 6 Critical, 61 High, 28 Medium, 2 Low, 2 Unknown |
-| Herkunft | `(*)` 58, `(T)` 40, `(G)` 1 |
-| Metadata | `grype+trivy`, Grype 0.118.0, Trivy 0.74.0 |
-
-**Die Abdeckung der Engines ist nicht stabil.** In den Fixtures vom
-selben Tag (Grype 0.112, aeltere DB) fand Trivy *nichts*, was Grype nicht
-auch fand: `(*)` 94, `(G)` 21, `(T)` 0. Mit aktuellen Engines und
-frischen Datenbanken kehrt sich das fast um: `(T)` 40 gegen `(G)` 1.
-Welcher Scanner mehr findet, haengt also vom Datenbankstand ab, nicht vom
-Scanner. Das ist das staerkste Argument fuer den Ensemble-Betrieb, und es
-war vor dem Test nicht bekannt.
-
-## 14. Voraussetzungen fuer den Betrieb als Gate
-
-Ein Scanner allein blockiert nichts. Pro Projekt braucht es:
-
-| Einstellung | Wirkung |
-|---|---|
-| Scan bei Push | sonst entsteht nie ein Bericht |
-| Pull blockieren | die eigentliche Sperre |
-| Schwelle, z. B. Critical | ab wann gesperrt wird |
-| Scanner zugewiesen | Harbor fuehrt genau einen pro Projekt |
-
-Die CVE-Allowlist ist der Ausnahmemechanismus dazu. Ein Eintrag mit
-Ablaufdatum gilt fuer den gesamten Bericht, also fuer alle Engines
-gleichzeitig. Genau das macht den Ensemble-Ansatz betrieblich tragfaehig:
-eine Ausnahmeliste statt einer pro Scanner.
-
-Die Pull-Sperre sollte projektweise scharf geschaltet werden, nicht
-ueberall auf einmal. Sie verhindert auch das Ziehen bereits laufender
-Images, ein Pod-Neustart kann dadurch fehlschlagen, bevor jemand die
-Befunde gesehen hat.
+Two real reports of one image are two stable, versioned JSON schemas, and
+the differences between them are mechanical: identifier spelling, a `v` or `go`
+prefix, a space after a comma, an engine's severity scale. Explicit rules
+handle those with identical results every time. A model would add
+nondeterminism and latency to the decision that releases or blocks an image.
+Analysing discrepancies between engines offline, to find new normalisation
+rules, is a different matter and has no effect on the gate.
