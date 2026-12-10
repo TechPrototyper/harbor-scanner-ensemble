@@ -48,77 +48,18 @@ func main() {
 	logger.Info("starting", "addr", cfg.Addr, "grype", cfg.GrypePath, "log_level", cfg.LogLevel)
 
 	store := job.NewMemoryStore()
-	mapperOpts := grype.MapperOptions{PreferCVE: cfg.PreferCVE}
-	runner := grype.NewCLIRunner(grype.CLIOptions{
-		MapperOptions:   &mapperOpts,
-		Path:            cfg.GrypePath,
-		Timeout:         cfg.ScanTimeout,
-		InsecureSkipTLS: cfg.InsecureSkipTLS,
-		UseHTTP:         cfg.UseHTTP,
-		DBAutoUpdate:    cfg.DBAutoUpdate,
-	})
-
-	// The registry holds every driver the adapter can run; SCANNER_ENGINES
-	// selects which of them scan. With a single engine the server keeps
-	// the legacy single-runner path (byte-identical reports, no
-	// provenance prefixes); with two or more it runs engine.RunAll and
-	// folds the results with merge.Merge.
-	registry := engine.NewRegistry()
-	if err := registry.Register("grype", runner); err != nil {
-		fmt.Fprintf(os.Stderr, "register grype: %v\n", err)
-		os.Exit(1)
-	}
+	runner := newGrypeRunner(cfg, logger)
 	trivyDriver := trivy.New(trivy.Options{
 		Path:        cfg.TrivyPath,
 		Timeout:     cfg.EngineTimeout,
 		InsecureTLS: cfg.InsecureSkipTLS,
 		UseHTTP:     cfg.UseHTTP,
 	})
-	if err := registry.Register("trivy", trivyDriver); err != nil {
-		fmt.Fprintf(os.Stderr, "register trivy: %v\n", err)
-		os.Exit(1)
-	}
-	selected, err := registry.Select(cfg.Engines)
+	handler, err := newHandler(cfg, logger, store, runner, trivyDriver, 0)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "config: %v\n", err)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
-	var engines []engine.Named
-	if cfg.UseEnginePath() {
-		engines = selected
-	}
-
-	scanner := harbor.Scanner{Name: "Grype", Vendor: "Anchore"}
-	if len(engines) > 0 {
-		scanner.Name = api.ScannerName(cfg.Engines)
-		scanner.Vendor = "Anchore, Aqua Security"
-	}
-
-	var dbUpdatedAt func() time.Time
-	if hasEngine(cfg.Engines, "grype") {
-		version, dbBuilt, err := runner.Version(context.Background())
-		if err != nil {
-			logger.Warn("grype version unavailable", "error", err.Error())
-		} else {
-			scanner.Version = version
-			logger.Info("grype ready", "version", version, "db_built_at", dbBuilt.UTC().Format(time.RFC3339))
-			if !dbBuilt.IsZero() {
-				dbUpdatedAt = func() time.Time { return dbBuilt }
-			}
-		}
-	}
-
-	handler := api.New(api.Options{
-		Scanner:       scanner,
-		RefreshAfter:  15,
-		DBUpdatedAt:   dbUpdatedAt,
-		MapperOptions: mapperOpts,
-		Logger:        logger,
-		Engines:       engines,
-		EngineTimeout: cfg.EngineTimeout,
-		AllowPartial:  cfg.AllowPartial,
-		MergeOptions:  mergeOptions(cfg.ProvenancePrefix),
-	}, store, runner)
 
 	if cfg.JobTTL > 0 && cfg.CleanupInterval > 0 {
 		go runCleanupTicker(cfg.CleanupInterval, func() int { return store.Cleanup(cfg.JobTTL) }, logger)
@@ -147,6 +88,83 @@ func main() {
 		}
 	}
 	logger.Info("stopped")
+}
+
+// newGrypeRunner builds the Grype driver from the configuration. It
+// logs through logger, which is where a missing vulnerability database
+// is reported.
+func newGrypeRunner(cfg config.Config, logger *slog.Logger) *grype.CLIRunner {
+	mapperOpts := grype.MapperOptions{PreferCVE: cfg.PreferCVE}
+	return grype.NewCLIRunner(grype.CLIOptions{
+		MapperOptions:   &mapperOpts,
+		Path:            cfg.GrypePath,
+		Timeout:         cfg.ScanTimeout,
+		InsecureSkipTLS: cfg.InsecureSkipTLS,
+		UseHTTP:         cfg.UseHTTP,
+		DBAutoUpdate:    cfg.DBAutoUpdate,
+		Logger:          logger,
+	})
+}
+
+// newHandler assembles the adapter's HTTP handler. Both engines are
+// registered; SCANNER_ENGINES selects which of them scan. With the default
+// single "grype" engine the server keeps the legacy single-runner path
+// (byte-identical reports, no provenance prefixes); with anything else it
+// runs engine.RunAll and folds the results with merge.Merge.
+//
+// The vulnerability database dates in /metadata are not read here: the
+// server asks the engines (Info) and refreshes the answer every
+// infoTTL (0: the toolkit's default of ten minutes), so they follow a
+// database that is replaced while the pod runs. Starting never depends on
+// them: a missing or invalid database is a warning, not an error.
+func newHandler(cfg config.Config, logger *slog.Logger, store job.Store, runner *grype.CLIRunner, trivyDriver engine.Driver, infoTTL time.Duration) (http.Handler, error) {
+	registry := engine.NewRegistry()
+	if err := registry.Register("grype", runner); err != nil {
+		return nil, fmt.Errorf("register grype: %w", err)
+	}
+	if err := registry.Register("trivy", trivyDriver); err != nil {
+		return nil, fmt.Errorf("register trivy: %w", err)
+	}
+	selected, err := registry.Select(cfg.Engines)
+	if err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	var engines []engine.Named
+	if cfg.UseEnginePath() {
+		engines = selected
+	}
+
+	scanner := harbor.Scanner{Name: "Grype", Vendor: "Anchore"}
+	if len(engines) > 0 {
+		scanner.Name = api.ScannerName(cfg.Engines)
+		scanner.Vendor = "Anchore, Aqua Security"
+	}
+	if hasEngine(cfg.Engines, "grype") {
+		version, dbBuilt, err := runner.Version(context.Background())
+		switch {
+		case err != nil:
+			logger.Warn("grype version unavailable", "error", err.Error())
+		case dbBuilt.IsZero():
+			// the runner has already said why, with Grype's own message
+			scanner.Version = version
+			logger.Info("grype ready", "version", version)
+		default:
+			scanner.Version = version
+			logger.Info("grype ready", "version", version, "db_built_at", dbBuilt.UTC().Format(time.RFC3339))
+		}
+	}
+
+	return api.New(api.Options{
+		Scanner:       scanner,
+		RefreshAfter:  15,
+		MapperOptions: grype.MapperOptions{PreferCVE: cfg.PreferCVE},
+		Logger:        logger,
+		Engines:       engines,
+		EngineTimeout: cfg.EngineTimeout,
+		EngineInfoTTL: infoTTL,
+		AllowPartial:  cfg.AllowPartial,
+		MergeOptions:  mergeOptions(cfg.ProvenancePrefix),
+	}, store, runner), nil
 }
 
 // logLevel maps SCANNER_LOG_LEVEL (validated by config) to a slog level.
