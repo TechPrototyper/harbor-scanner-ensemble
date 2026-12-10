@@ -28,7 +28,7 @@ dbCacheDir: /tmp/grype-db
 trivyCacheDir: /tmp/trivy-db
 
 # Adapter configuration. Each key maps to a SCANNER_* environment variable
-# (see internal/config). Values are rendered as strings.
+# (see the configuration table in the README). Values are rendered as strings.
 config:
   apiAddr: ":8080"
   scanTimeout: 5m
@@ -44,6 +44,9 @@ config:
   engineTimeout: 5m
   allowPartial: false
   provenancePrefix: true
+  # Rendered as SCANNER_DB_REFRESH_INTERVAL, which the adapter accepts but does
+  # not act on yet: nothing re-downloads a database at this interval. The
+  # databases are fetched by the init containers when the pod starts.
   dbRefreshInterval: 12h
 
 # The adapter has no auth of its own; the ServiceAccount is for the cluster

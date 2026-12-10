@@ -42,12 +42,14 @@ the API server reviews for you, at release time.
 reservation, not a measurement, and the scheduler only looks at the
 reservation.
 
-**Fix.** The chart requests `cpu: "0"`. That is not a trick to sneak past
-the scheduler. The adapter is idle between scans and the engines are
-short bursts; a reservation would claim capacity that is genuinely not
-needed, on a cluster where the reservations are already the scarce
-resource. Limits still apply. The in-cluster Kaniko build jobs use the
-same pattern for the same reason.
+**Fix.** Keep the request small and the limit generous. The adapter is
+idle between scans and the engines are short bursts; a big reservation
+would claim capacity that is genuinely not needed, on a cluster where the
+reservations are already the scarce resource. The chart defaults to a
+request of `100m` CPU; on a cluster that is committed to the last
+millicore, set `resources.requests.cpu` to `"0"`. That is not a trick to
+sneak past the scheduler, it is an honest statement that the workload needs
+no reserved capacity. Limits still apply.
 
 **Rule of thumb.** On a cluster that schedules by request, check
 `kubectl describe node` for *Allocated resources* before assuming a
@@ -62,11 +64,11 @@ numbers, and they can be far apart.
 unable to create listing temp file: open /tmp/grype-db-listing977908185: read-only file system
 ```
 
-Trivy fails the same way, verified against `aquasec/trivy:0.74.0` in the
-same pod spec:
+Trivy fails the same way (reproduced with `aquasec/trivy:0.77.0` and a
+read-only root filesystem):
 
 ```
-failed to create a temp dir: mkdir /tmp/trivy-3552432684: read-only file system
+failed to create temp dir: mkdir /tmp/trivy-2209989368: read-only file system
 ```
 
 **Cause.** `readOnlyRootFilesystem: true` is right for this workload, and
@@ -98,8 +100,8 @@ In `.github/workflows/ci.yml`, job `chart`:
   and Harbor must poll the instance that ran the scan.
 
 Hurdle 2 is a property of the cluster, not of the chart, so it is not
-something CI can assert. The chart's default of `cpu: "0"` is the
-mitigation, and the reasoning is in `values.yaml` next to the value.
+something CI can assert. The small default request is the mitigation, and
+the reasoning is in `values.yaml` next to the value.
 
 ## Harbor registration
 

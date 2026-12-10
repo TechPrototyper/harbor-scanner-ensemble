@@ -7,11 +7,11 @@ Harbor scanner adapter ({{ .Values.config.engines }}) deployed.
    URL: http://<service-name>.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
 
 2. Register the adapter in Harbor:
-   - Scanner name: Grype
+   - Scanner name: any; the adapter reports itself as {{ .Values.config.engines | replace "," "+" }}
    - Adapter type: os-package-vulnerability
    - URL: the internal Service URL above
 
 Notes:
 - Exactly one replica is deployed (in-memory job store); the chart refuses replicaCount > 1.
-- The adapter runs non-root with a read-only root filesystem; each engine's DB lives on its own writable emptyDir and is fetched at startup by an init container (`grype db update`, `trivy db download`).
+- The adapter runs non-root with a read-only root filesystem; each engine's DB lives on its own writable emptyDir and is fetched once when the pod starts, by an init container (`grype db update`, `trivy image --download-db-only`). Grype never refreshes it afterwards, so restart the pod to fetch a new one (by default Grype also stops accepting a database built more than five days ago); Trivy refreshes its own during scans once its database says it is due.
 - Configure via values.config (mapped to SCANNER_* environment variables).

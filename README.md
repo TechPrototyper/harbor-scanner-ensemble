@@ -92,12 +92,32 @@ failures cost us a deployment each, and none of them is reported by
 engine is worse than one that visibly fails. Turn it on only if you would
 rather scan with one engine than not at all.
 
+The full list of settings, and how the engines' results are merged, is in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Databases
+
+Each engine's vulnerability database is downloaded when the pod starts, by init
+containers of the same image. Grype never refreshes its database afterwards
+(restart the pod to get a new one); Trivy refreshes its own during scans once
+its database is due. `/metadata` reports both databases' build dates, and
+Harbor's `vulnerability-database-updated-at` is the older of the two. A
+missing Grype database is logged as a warning and never stops the adapter from
+starting.
+
+## Building
+
+Both engines are taken, unchanged, from their official images, and their
+versions are build arguments (`GRYPE_VERSION`, `TRIVY_VERSION`); see
+[deploy/README.md](deploy/README.md).
+
 ## Adding a third engine
 
-Implement the toolkit's `Driver` interface and register it. Nothing in the
-merge, the provenance markers or the report assumes two engines — the
-registry only insists that no two engine names start with the same letter,
-since that letter is the marker.
+Implement the toolkit's `Driver` interface, register it, and add its name to
+the known engines in the toolkit's `pkg/config`. Nothing in the merge, the
+provenance markers or the report assumes two engines — the registry only
+insists that no two engine names start with the same letter, since that
+letter is the marker.
 
 ## License
 

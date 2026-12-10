@@ -2,7 +2,8 @@ name: release
 
 on:
   push:
-    tags: ['v*']
+    # vMAJOR.MINOR.PATCH, optionally with a pre-release suffix (v0.2.0-rc.1)
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
 
 permissions:
   contents: read
@@ -27,7 +28,8 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            # a pre-release must not move "latest"
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -45,6 +47,9 @@ jobs:
       - name: package and push the chart
         run: |
           version="${GITHUB_REF_NAME#v}"
+          # OCI repository names must be lower case; the owner is not
+          # ("TechPrototyper"), and helm rejects it as an invalid repository.
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
           helm package charts/harbor-scanner-ensemble --version "$version" --app-version "$version"
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm push "harbor-scanner-ensemble-${version}.tgz" oci://ghcr.io/${{ github.repository_owner }}/charts
+          helm push "harbor-scanner-ensemble-${version}.tgz" "oci://ghcr.io/${owner}/charts"

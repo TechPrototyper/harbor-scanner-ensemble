@@ -71,9 +71,9 @@ spec:
             - /usr/bin/trivy
           args:
             # `trivy db` does not exist: verified against aquasec/trivy:0.74.0
-            # in-cluster, the CLI has no db subcommand at all. The documented
-            # way to pre-warm the database is a scan invocation that stops
-            # after the download.
+            # in-cluster and again against 0.77.0 (unknown command "db"), the
+            # CLI has no db subcommand at all. The documented way to pre-warm
+            # the database is a scan invocation that stops after the download.
             - image
             - --download-db-only
             - --quiet
