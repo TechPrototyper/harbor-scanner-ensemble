@@ -112,7 +112,6 @@ scan:
 | `mirror.gcr.io:443` | refresh | Trivy's vulnerability database and Java index database (Trivy's first choice) |
 | `ghcr.io:443`, `pkg-containers.githubusercontent.com:443` | refresh, only if `mirror.gcr.io` fails | the same two Trivy databases (Trivy's fallback, not exercised in our runs) |
 | your Harbor (internal registry address) | scan | pulling the image |
-| `check.trivy.dev:443` | scan | Trivy's version check; not needed, a scan does not depend on it (see below) |
 
 The init containers need the same first three. If you run an egress policy,
 allow them for the adapter container, or set `config.dbRefreshInterval: "0"`
@@ -154,15 +153,16 @@ below 1.5 GiB. The memory *request* can stay small (256 MiB).
 and 38 s (Trivy) on a fast link, so the pod becomes ready after roughly two
 minutes. The adapter container is not started before they finish.
 
-**Trivy's version check.** Every Trivy run, scans included, contacts
-`check.trivy.dev` once (observed with the logging proxy). It is Trivy's version
-check, sent with anonymous telemetry. It is best-effort by Trivy's own source
-(`pkg/notification`: a 3-second timeout, failures logged at debug level only), so
-a scan does not depend on it; we did not block the host in our runs, so that
-remains a reading of the source, not a measurement. The adapter leaves it as it
-is. To switch it off, set `TRIVY_SKIP_VERSION_CHECK=true` and
-`TRIVY_DISABLE_TELEMETRY=true` on the adapter container (both are needed: with
-only the first, Trivy still sends the telemetry request).
+**Trivy's version check and telemetry.** Trivy contacts `check.trivy.dev` on
+every run, for a version check and for anonymous usage data. The adapter turns
+both off: its Trivy driver runs every Trivy process (scans, database downloads
+and `trivy version`) with `TRIVY_SKIP_VERSION_CHECK=true` and
+`TRIVY_DISABLE_TELEMETRY=true`. You do not need to set anything, and the adapter
+container needs no egress to `check.trivy.dev`. The init containers are
+started by the chart, not by the adapter, and do not set these variables. The
+variable names come from Trivy v0.77.0's flag definitions; we did not confirm
+the effect with a network capture. If you still see that host in an egress log,
+it is safe to block it.
 
 ## What the CI checks are
 
