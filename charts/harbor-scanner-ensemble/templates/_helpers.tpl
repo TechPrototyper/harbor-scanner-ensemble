@@ -123,11 +123,17 @@ emptyDir (vulnerability database and Java index database both live under
 it) so a read-only root filesystem is safe. Used by the init containers
 (trivy image --download-db-only, --download-java-db-only) and inherited by
 the adapter, which passes the process env to the trivy children: the scans
-and the refresher.
+and the refresher. It also turns off Trivy's version check and telemetry,
+so no Trivy process contacts check.trivy.dev (the adapter's own Trivy
+driver sets the same two variables; here the init containers get them too).
 */}}
 {{- define "harbor-scanner-ensemble.trivyEnv" -}}
 - name: TRIVY_CACHE_DIR
   value: {{ .Values.trivyCacheDir | quote }}
+- name: TRIVY_SKIP_VERSION_CHECK
+  value: "true"
+- name: TRIVY_DISABLE_TELEMETRY
+  value: "true"
 
 {{- end -}}
 

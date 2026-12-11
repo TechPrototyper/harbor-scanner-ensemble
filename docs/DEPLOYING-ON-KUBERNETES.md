@@ -158,8 +158,8 @@ every run, for a version check and for anonymous usage data. The adapter turns
 both off: its Trivy driver runs every Trivy process (scans, database downloads
 and `trivy version`) with `TRIVY_SKIP_VERSION_CHECK=true` and
 `TRIVY_DISABLE_TELEMETRY=true`. You do not need to set anything, and the adapter
-container needs no egress to `check.trivy.dev`. The init containers are
-started by the chart, not by the adapter, and do not set these variables. The
+container needs no egress to `check.trivy.dev`. The chart sets the same two
+variables on the Trivy init containers, which the adapter does not start. The
 variable names come from Trivy v0.77.0's flag definitions; we did not confirm
 the effect with a network capture. If you still see that host in an egress log,
 it is safe to block it.
