@@ -28,7 +28,8 @@ jobs:
       - name: chart renders with both engines
         run: |
           out=$(helm template t charts/harbor-scanner-ensemble --set config.engines='grype\,trivy')
-          for want in SCANNER_ENGINES GRYPE_DB_CACHE_DIR TRIVY_CACHE_DIR --download-db-only /healthz; do
+          for want in SCANNER_ENGINES GRYPE_DB_CACHE_DIR TRIVY_CACHE_DIR --download-db-only --download-java-db-only \
+                     SCANNER_DB_REFRESH_INTERVAL SCANNER_DB_MAX_AGE SCANNER_MAX_CONCURRENT SCANNER_TRIVY_SKIP_DB_UPDATE /healthz; do
             echo "$out" | grep -q -- "$want" || { echo "missing in rendered chart: $want"; exit 1; }
           done
           echo "$out" | grep -q 'replicas: 1' || { echo "must render exactly one replica"; exit 1; }

@@ -99,6 +99,18 @@ engine DB location env vars.
   value: {{ .Values.config.provenancePrefix | quote }}
 - name: SCANNER_DB_REFRESH_INTERVAL
   value: {{ .Values.config.dbRefreshInterval | quote }}
+- name: SCANNER_DB_REFRESH_TIMEOUT
+  value: {{ .Values.config.dbRefreshTimeout | quote }}
+- name: SCANNER_DB_REFRESH_WAIT
+  value: {{ .Values.config.dbRefreshWait | quote }}
+- name: SCANNER_DB_MAX_AGE
+  value: {{ .Values.config.dbMaxAge | quote }}
+- name: SCANNER_TRIVY_SKIP_DB_UPDATE
+  value: {{ .Values.config.trivySkipDBUpdate | quote }}
+- name: SCANNER_MAX_CONCURRENT
+  value: {{ .Values.config.maxConcurrentScans | quote }}
+- name: SCANNER_QUEUE_TIMEOUT
+  value: {{ .Values.config.queueTimeout | quote }}
 {{ include "harbor-scanner-ensemble.dbEnv" . }}
 {{- if has "trivy" (splitList "," .Values.config.engines) }}
 {{ include "harbor-scanner-ensemble.trivyEnv" . }}
@@ -106,10 +118,12 @@ engine DB location env vars.
 {{- end -}}
 
 {{/*
-Trivy DB location env vars. Both point inside the writable trivy-db
-emptyDir so a read-only root filesystem is safe. Used by the init
-container (trivy db download) and inherited by the adapter (which passes
-the process env to the trivy child).
+Trivy DB location env var. It points inside the writable trivy-db
+emptyDir (vulnerability database and Java index database both live under
+it) so a read-only root filesystem is safe. Used by the init containers
+(trivy image --download-db-only, --download-java-db-only) and inherited by
+the adapter, which passes the process env to the trivy children: the scans
+and the refresher.
 */}}
 {{- define "harbor-scanner-ensemble.trivyEnv" -}}
 - name: TRIVY_CACHE_DIR

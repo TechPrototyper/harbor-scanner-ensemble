@@ -13,5 +13,6 @@ Harbor scanner adapter ({{ .Values.config.engines }}) deployed.
 
 Notes:
 - Exactly one replica is deployed (in-memory job store); the chart refuses replicaCount > 1.
-- The adapter runs non-root with a read-only root filesystem; each engine's DB lives on its own writable emptyDir and is fetched once when the pod starts, by an init container (`grype db update`, `trivy image --download-db-only`). Grype never refreshes it afterwards, so restart the pod to fetch a new one (by default Grype also stops accepting a database built more than five days ago); Trivy refreshes its own during scans once its database says it is due.
+- The adapter runs non-root with a read-only root filesystem; each engine's DB lives on its own writable emptyDir. Init containers fetch the databases once when the pod starts (`grype db update`, `trivy image --download-db-only`, `trivy image --download-java-db-only`); from then on the adapter refreshes them itself every {{ .Values.config.dbRefreshInterval }} (0 turns that off), holding scans back while it does. Its container therefore needs outbound HTTPS to the engines' database hosts, not only to Harbor (see docs/DEPLOYING-ON-KUBERNETES.md).
+- At most {{ .Values.config.maxConcurrentScans }} scans run at once (0 means no limit); further ones wait and stay pending for Harbor.
 - Configure via values.config (mapped to SCANNER_* environment variables).

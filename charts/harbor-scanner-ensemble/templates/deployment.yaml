@@ -33,7 +33,9 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       # Pull the engine DBs into their emptyDirs before the adapter starts
-      # so the first scan does not pay the download.
+      # so the first scan does not pay the download. The adapter refreshes
+      # them itself from then on (config.dbRefreshInterval); these only
+      # provide the cold start.
       initContainers:
         - name: grype-db
           image: {{ include "harbor-scanner-ensemble.image" . }}
@@ -87,6 +89,30 @@ spec:
             {{- include "harbor-scanner-ensemble.trivyMount" . | nindent 10 }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
+        # Scans run with Trivy's Java index database update skipped, and
+        # Trivy fails a scan that meets a JAR when that database is not
+        # there ("--skip-java-db-update cannot be specified on the first
+        # run"), so it has to be fetched as well. It needs a command of its
+        # own: Trivy stops after the first of the two download-only flags.
+        - name: trivy-java-db
+          image: {{ include "harbor-scanner-ensemble.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy | quote }}
+          command:
+            - /usr/bin/trivy
+          args:
+            - image
+            - --download-java-db-only
+            - --quiet
+          env:
+          - name: HOME
+            value: {{ .Values.trivyCacheDir | quote }}
+          - name: TMPDIR
+            value: {{ .Values.trivyCacheDir | quote }}
+          {{- include "harbor-scanner-ensemble.trivyEnv" . | nindent 10 }}
+          volumeMounts:
+            {{- include "harbor-scanner-ensemble.trivyMount" . | nindent 10 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
         {{- end }}
       containers:
         - name: adapter
@@ -95,8 +121,10 @@ spec:
           env:
             - name: HOME
               value: {{ .Values.dbCacheDir | quote }}
-            # The adapter runs the engines per scan, so it needs the same
-            # writable temp directory the init containers need.
+            # The adapter runs the engines per scan and, between scans, their
+            # database downloads, so it needs the same writable temp directory
+            # the init containers need. (A refresh also writes to the cache
+            # directories, which are mounted read-write below.)
             - name: TMPDIR
               value: {{ .Values.dbCacheDir | quote }}
             {{- include "harbor-scanner-ensemble.scannerEnv" . | nindent 12 }}
