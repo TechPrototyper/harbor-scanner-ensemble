@@ -60,19 +60,22 @@ which publishes two things:
 * the Helm chart as `oci://ghcr.io/techprototyper/charts/harbor-scanner-ensemble`,
   with chart version and appVersion set to the tag without its `v`.
 
-The chart's default image tag is its appVersion, so chart `0.2.0` pulls image
-`0.2.0`. The workflow creates no GitHub Release page and does not run the
-tests: tag only a commit whose CI is green.
+The chart's default image tag is its appVersion, so chart `0.3.0` pulls image
+`0.3.0`. The workflow does not create a GitHub Release page (create one by hand
+if you want one; the one for v0.2.0 was) and it does not run the tests: tag
+only a commit whose CI is green.
 
-Two things GitHub does not do for you the first time:
+After the first publish of a package, check two things in its package
+settings. For this repository's packages both turned out fine without any
+action, but GitHub's behaviour has varied and the check is cheap:
 
-* A package first pushed by a workflow is **private**. Set the image package
-  and the chart package to public in the package settings, or neither
-  `helm install` nor the pod can pull anonymously.
-* The image is linked to this repository automatically (it carries the
-  `org.opencontainers.image.source` label), the chart package is not. Link it
-  once in its package settings ("Connect repository"), otherwise later
-  pushes of the workflow's token may be refused.
+* **Visibility.** A package first pushed by a workflow may start out private,
+  in which case neither `helm install` nor the pod can pull it anonymously.
+  Here the image and the chart package came out public.
+* **Repository link.** The image is linked to this repository through its
+  `org.opencontainers.image.source` label. If a package is not linked (check
+  the chart package), link it with "Connect repository"; otherwise later
+  pushes of the workflow's token may be refused. Here both were linked.
 
 ## Building inside a cluster
 

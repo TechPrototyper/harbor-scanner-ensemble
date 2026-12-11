@@ -34,7 +34,10 @@ Non-goals
 * Authentication of the adapter itself. Restrict access with network policy.
 * Scanning anything but vulnerabilities of OS and language packages
   (`trivy --scanners vuln`; no secrets, misconfiguration or licences).
-* Refreshing vulnerability databases in a running pod (see "Database handling").
+* Unattended recovery from a broken database. The adapter refreshes the
+  databases on a schedule and keeps the old one when a refresh fails, but a
+  database too old to scan with makes scans fail visibly (see "Database
+  handling"); it does not degrade quietly.
 
 ## Request flow
 
@@ -42,6 +45,10 @@ Non-goals
 Harbor ── POST /api/v1/scan ──▶ job store (Pending) ──▶ 202 + job id
                                      │
                                      ▼  goroutine
+                          wait for a free scan slot (SCANNER_MAX_CONCURRENT)
+                          and for any database refresh to finish; job: Running
+                                     │
+                                     ▼
                           engine.RunAll: every engine in parallel,
                           each with its own timeout
                                      │
@@ -57,6 +64,15 @@ and never logged. `GET /api/v1/metadata` and `GET /healthz` complete the
 surface. With the default single engine `grype` the server takes the legacy
 single-runner path (no merge, no provenance prefix); with any other
 `SCANNER_ENGINES` it takes the multi-engine path described here.
+
+A scan that has to wait (all slots busy, or a database refresh running) stays
+`Pending`, which Harbor sees as the same `302` it gets for any unfinished
+job. It becomes `Running` when it is admitted, and the engines' timeouts start
+then: time spent in the queue never counts against a scan, however long
+Harbor's "scan all" makes it wait. `SCANNER_QUEUE_TIMEOUT` (one hour by
+default) bounds the wait; a scan that exceeds it fails with a message that
+says what it was still waiting for, and a scan that is still queued when the
+adapter shuts down fails the same way instead of vanishing.
 
 ## The engine driver interface
 
@@ -235,20 +251,85 @@ not scanning.
 
 Both engines need their vulnerability database on a writable volume
 (`readOnlyRootFilesystem` is on; each engine also needs `HOME` and `TMPDIR`
-there, see [DEPLOYING-ON-KUBERNETES.md](DEPLOYING-ON-KUBERNETES.md)).
+there, see [DEPLOYING-ON-KUBERNETES.md](DEPLOYING-ON-KUBERNETES.md)). The
+databases are large: on disk about 3.8 GB for Grype, 2.0 GB for Trivy's
+vulnerability database and 1.6 GB for Trivy's Java index database (measured
+December 2026; they grow).
 
 * **At pod start**, init containers of the same image download the databases
-  into one `emptyDir` per engine: `grype db update` and
-  `trivy image --download-db-only --quiet`.
-* **Grype** is run with `GRYPE_DB_AUTO_UPDATE=false`
-  (`SCANNER_GRYPE_DB_AUTO_UPDATE`): the database is never refreshed afterwards.
-  Restart the pod to fetch a new one. By default Grype also refuses a
-  database built more than five days ago.
-* **Trivy** is not told to skip its update (`TRIVY_SKIP_DB_UPDATE=false`), so it
-  downloads a fresh database during a scan once its current one says it is due,
-  which needs network access to its database registry at scan time.
-* `SCANNER_DB_REFRESH_INTERVAL` is accepted and validated but nothing acts on it.
-  No process re-downloads databases on a timer.
+  into one `emptyDir` per engine: `grype db update`,
+  `trivy image --download-db-only --quiet` and
+  `trivy image --download-java-db-only --quiet`. Trivy needs two commands
+  because it stops after the first of the two flags.
+* **While the pod runs**, the adapter refreshes them itself every
+  `SCANNER_DB_REFRESH_INTERVAL` (six hours by default; zero turns it off),
+  with the same three commands, run by the adapter process in the adapter
+  container. The first refresh is one interval after start, not at start. No
+  registry credential is passed to them.
+* **Scans never update a database.** Grype runs with
+  `GRYPE_DB_AUTO_UPDATE=false`, Trivy with `TRIVY_SKIP_DB_UPDATE=true` and
+  `TRIVY_SKIP_JAVA_DB_UPDATE=true`.
+
+**Why scans must not update.** Trivy passes the registry credential of the
+image pull, the bearer token the adapter sets as `TRIVY_REGISTRY_TOKEN`, on
+to the registry that serves its databases as well. That registry answers
+`UNAUTHORIZED` (mirror.gcr.io) or `DENIED: invalid token` (ghcr.io), and Trivy
+does not retry it. A Trivy that updates during a scan therefore works until its
+database says an update is due, about a day after it was fetched, and then
+fails every scan. The same holds for the Java index database, which Trivy opens
+lazily the first time it meets a JAR in a layer it has not analysed before
+(it fails the scan if that database is missing and its update is skipped, so
+the refresher and the init containers fetch it). Grype has a different problem:
+it replaces its database by deleting the old directory and renaming the new one
+into place, with no lock, so a scan that starts during the replacement finds
+"database does not exist".
+
+**Scans and refreshes take turns.** Every scan holds a read lock for as long
+as its engines run; a refresh holds the write lock. A refresh therefore waits
+for the scans in progress, and scans that arrive while one is due or running
+wait for it. The lock is global, not per engine: every scan runs every active
+engine, so a per-engine lock would add bookkeeping and no concurrency. A
+refresh that is waiting keeps new scans out (otherwise a steady stream of
+overlapping scans would keep it out for ever). The wait is bounded by
+`SCANNER_DB_REFRESH_WAIT` (15 minutes): a scan that hangs does not hold the
+databases hostage, the round is skipped with a warning, the scans are let in
+again, and the refresh is tried again early. A round holds the lock for all
+engines, one after the other; each engine has its own timeout
+(`SCANNER_DB_REFRESH_TIMEOUT`, ten minutes).
+
+**Failure.** A refresh that fails (network, registry, timeout) is logged at
+`warn` with the engine's own message, the engine keeps its old database, and the
+next engine still runs. The engines that failed are tried once more early (a
+quarter of the interval, at most 30 minutes), then wait for their regular turn.
+The adapter never exits because of a refresh. Each successful refresh logs one
+line with the engine, the duration and the database date before and after
+(`db_change`).
+
+**No quiet staleness.** Trivy accepts a database of any age once its update is
+skipped. The adapter therefore refuses to scan with Trivy when the database was
+built longer ago than `SCANNER_DB_MAX_AGE` (120 hours, the same rule Grype
+applies on its own); the error names the database's date and the limit, and with
+`SCANNER_ALLOW_PARTIAL=false` the scan fails. The date comes from `trivy version
+--format json` and is remembered for five minutes and forgotten after a refresh,
+so the check starts no process per scan. If the date cannot be read the scan
+fails too. Grype's own refusal (database built more than five days ago) reaches
+the scan error unchanged. The check covers the vulnerability database; the Java
+index database is refreshed on the same schedule and its refresh failures are
+logged, but its age is not checked.
+
+**Trivy updates when it is due, not when we ask.** `trivy image
+--download-db-only` only downloads when the local database's `NextUpdate` has
+passed (Trivy publishes a database about every six hours, with `NextUpdate`
+24 hours after its build). A shorter refresh interval makes the adapter check
+more often, not Trivy's database fresher than that. Grype's database is
+published daily, and `grype db update` always asks.
+
+**Grype's own update.** `SCANNER_GRYPE_DB_AUTO_UPDATE=true` is the alternative:
+Grype updates itself during scans, with the race described above. With the
+refresher on, the setting is ignored and the adapter says so in its log at
+start; set `SCANNER_DB_REFRESH_INTERVAL=0` to use Grype's own update instead.
+Refusing to start would have turned an upgrade of a deployment that enabled it
+(a workaround for the five-day limit) into a crash loop.
 
 `GET /api/v1/metadata` reports `scanner.name` (the engine names joined with
 `+`), `scanner.version` (Grype's version, when Grype is active) and, as properties, every engine's
@@ -278,12 +359,18 @@ All keys are environment variables; invalid values stop the process at startup.
 | `SCANNER_PREFER_CVE` | `true` | report findings under their CVE where Grype relates them to one |
 | `SCANNER_GRYPE_PATH` / `SCANNER_TRIVY_PATH` | `grype` / `trivy` (`/usr/bin/…` in the image) | engine binaries |
 | `SCANNER_SCAN_TIMEOUT` | `5m` | additional timeout of one Grype run |
-| `SCANNER_GRYPE_DB_AUTO_UPDATE` | `false` | let Grype update its database per scan |
+| `SCANNER_GRYPE_DB_AUTO_UPDATE` | `false` | let Grype update its database per scan; ignored while the refresher is on |
+| `SCANNER_TRIVY_SKIP_DB_UPDATE` | `true` | Trivy scans never update a database (leave it on, see "Database handling") |
+| `SCANNER_DB_REFRESH_INTERVAL` | `6h` | the adapter refreshes the databases this often; `0` or negative turns it off |
+| `SCANNER_DB_REFRESH_TIMEOUT` | `10m` | timeout of one engine's refresh |
+| `SCANNER_DB_REFRESH_WAIT` | `15m` | how long a refresh waits for running scans before it skips the round |
+| `SCANNER_DB_MAX_AGE` | `120h` | Trivy scans fail with a database built longer ago than this; `0` turns the check off |
+| `SCANNER_MAX_CONCURRENT` | `2` | scans running at once; `0` means unlimited |
+| `SCANNER_QUEUE_TIMEOUT` | `1h` | how long a scan may wait for a slot or a refresh; `0` means for ever |
 | `SCANNER_REGISTRY_INSECURE_SKIP_TLS` / `SCANNER_REGISTRY_USE_HTTP` | `false` | registry connection options |
 | `SCANNER_API_ADDR` | `:8080` | listen address |
 | `SCANNER_JOB_TTL` / `SCANNER_CLEANUP_INTERVAL` | `1h` / `5m` | how long finished jobs are kept; `0` disables cleanup |
 | `SCANNER_LOG_LEVEL` | `info` | debug, info, warn, error |
-| `SCANNER_DB_REFRESH_INTERVAL` | `12h` | accepted, currently without effect |
 
 ## Why no model in the scan path
 

@@ -87,6 +87,14 @@ failures cost us a deployment each, and none of them is reported by
 | `SCANNER_TRIVY_PATH` | `/usr/bin/trivy` | Trivy binary |
 | `SCANNER_REGISTRY_USE_HTTP` | `false` | plain HTTP to the registry |
 | `SCANNER_LOG_LEVEL` | `info` | debug, info, warn, error |
+| `SCANNER_DB_REFRESH_INTERVAL` | `6h` | the adapter refreshes the engines' databases this often; `0` turns it off |
+| `SCANNER_DB_REFRESH_TIMEOUT` | `10m` | timeout of one engine's refresh |
+| `SCANNER_DB_REFRESH_WAIT` | `15m` | how long a refresh waits for running scans before it skips the round |
+| `SCANNER_DB_MAX_AGE` | `120h` | Trivy scans fail with a database built longer ago than this; `0` turns the check off (Grype enforces its own five days) |
+| `SCANNER_TRIVY_SKIP_DB_UPDATE` | `true` | Trivy scans never update a database; leave it on |
+| `SCANNER_GRYPE_DB_AUTO_UPDATE` | `false` | let Grype update itself during scans; ignored while the refresher is on |
+| `SCANNER_MAX_CONCURRENT` | `2` | scans running at once; `0` means unlimited. The others wait, pending for Harbor |
+| `SCANNER_QUEUE_TIMEOUT` | `1h` | how long a scan may wait for a slot or a refresh before it fails; `0` means for ever |
 
 `SCANNER_ALLOW_PARTIAL=false` is deliberate: a gate that silently drops an
 engine is worse than one that visibly fails. Turn it on only if you would
@@ -98,12 +106,44 @@ The full list of settings, and how the engines' results are merged, is in
 ## Databases
 
 Each engine's vulnerability database is downloaded when the pod starts, by init
-containers of the same image. Grype never refreshes its database afterwards
-(restart the pod to get a new one); Trivy refreshes its own during scans once
-its database is due. `/metadata` reports both databases' build dates, and
-Harbor's `vulnerability-database-updated-at` is the older of the two. A
-missing Grype database is logged as a warning and never stops the adapter from
-starting.
+containers of the same image, and then refreshed by the adapter itself every
+six hours (`SCANNER_DB_REFRESH_INTERVAL`). A refresh waits for the scans in
+progress, and scans that arrive meanwhile wait for it, so no scan ever meets a
+database that is being replaced. A refresh that fails keeps the old database,
+is logged, and is retried once early. Scans themselves never update a database:
+Trivy would hand the registry token of the image pull to its own database
+registry, which rejects it, and every scan would fail from the day its database
+is due.
+
+If the refresh stops working, scans do not quietly go stale: Grype refuses a
+database built more than five days ago, and the adapter makes Trivy do the same
+(`SCANNER_DB_MAX_AGE`), so with the default `SCANNER_ALLOW_PARTIAL=false` such
+scans fail with an error that names the database's date.
+
+The adapter container now needs outbound HTTPS to the engines' database hosts,
+not only to Harbor; the list is in
+[docs/DEPLOYING-ON-KUBERNETES.md](docs/DEPLOYING-ON-KUBERNETES.md), with the
+disk and memory the databases need. `/metadata` reports both databases' build
+dates, and Harbor's `vulnerability-database-updated-at` is the older of the
+two. A missing Grype database is logged as a warning and never stops the
+adapter from starting.
+
+### Upgrading from 0.2.0
+
+* Scans are limited to two at a time (`SCANNER_MAX_CONCURRENT`); more wait and
+  stay pending in Harbor. Raise it, or set `0`, if your nodes can take more.
+* Trivy no longer updates its database during a scan (it never could do that
+  reliably, see above). It is refreshed by the adapter instead.
+* The adapter container makes outbound connections it did not make before.
+  Where egress is restricted, allow them or set
+  `SCANNER_DB_REFRESH_INTERVAL=0` (and restart the pod to fetch new databases,
+  as with 0.2.0).
+* A Trivy database older than 120 hours fails scans. `SCANNER_DB_MAX_AGE=0`
+  switches that off.
+* `SCANNER_GRYPE_DB_AUTO_UPDATE=true` is ignored while the refresher is on.
+* The pod needs about 12 GB of ephemeral storage for the databases (a refresh
+  holds the old and the new Grype database side by side; see the deployment
+  guide) and takes a couple of minutes to start cold.
 
 ## Building
 
